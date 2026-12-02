@@ -2904,6 +2904,13 @@ html body[data-game="1"] #appBgLayer{display:none !important;}
   html body[data-game="1"] #toolBody:has(>#wsGrid) .btn-row{margin-bottom:0!important}
 }
 </style>
+<style id="portraitBackSmall">
+/* Tombol kembali lebih kecil di mode potret (halaman tool dan game yang tidak layar penuh) */
+@media (orientation:portrait){
+  html body[data-kind="tool"] .page.active>.back-link{font-size:12px;font-weight:700;padding:4px 10px;gap:4px;margin-bottom:8px;border-width:1.2px;box-shadow:none;}
+  html body[data-kind="tool"] .page.active>.back-link svg{width:14px;height:14px;stroke-width:2.4;}
+}
+</style>
 </head>
 <body>
 <section id="seoInfo" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;">
@@ -4220,7 +4227,7 @@ _bootStage('Menyiapkan tema…', 15);
   }, 20000);
 })();
 /* Diagnosa: versi build + status kalau boot macet >7 detik (screenshot ini kalau masih mentok) */
-window._SANN_BUILD='b10-20261118';
+window._SANN_BUILD='b11-20261202';
 setTimeout(function(){
   try{
     var el=document.getElementById('bootSplash'); if(!el||el.dataset.hidden) return;
@@ -6459,6 +6466,9 @@ async function fsClaimUid(username){
   }catch(e){ console.warn('Gagal mengikat uid ke akun:', e && e.code ? e.code : e); }
 }
 
+function _withTimeout(p, ms){
+  return Promise.race([ Promise.resolve(p), new Promise(r=>setTimeout(r, ms)) ]);
+}
 async function initAuthGate(){
   const overlay = document.getElementById('gateOverlay');
   const savedUser = localStorage.getItem('sann_session_user');
@@ -6466,10 +6476,16 @@ async function initAuthGate(){
   // Kalau lagi offline dan ada sesi tersimpan dari login online sebelumnya,
   // langsung percaya sesi lokal itu tanpa nunggu Firebase (yang butuh internet
   // buat verifikasi & bahkan buat termuat sama sekali).
-  if(!navigator.onLine && savedUser){
-    overlay.style.display = 'none';
-    hideBootSplash();
-    return;
+  // navigator.onLine di WebView sering salah (Wi-Fi tersambung tapi internet mati),
+  // jadi dicek juga lewat detectOffline() dan status Firebase yang gagal termuat.
+  if(savedUser){
+    let _off = !navigator.onLine || !!window._firebaseOffline;
+    if(!_off){ try{ _off = await detectOffline(); }catch(e){ _off = false; } }
+    if(_off){
+      overlay.style.display = 'none';
+      hideBootSplash();
+      return;
+    }
   }
 
   // Sumber kebenaran sesi = Firebase Auth, bukan sekadar sessionStorage.
@@ -6484,7 +6500,7 @@ async function initAuthGate(){
     if(user && !savedUser && _gateLoading) return;
     if(user && savedUser){
       if(!localStorage.getItem('sann_progress_owner')) localStorage.setItem('sann_progress_owner', savedUser);
-      await ensureUidMapping(savedUser);
+      await _withTimeout(ensureUidMapping(savedUser), 4000).catch(()=>{});
       startPresence();
       startChatBadgeListener();
       startUpdateBadgeListener();
@@ -6495,7 +6511,7 @@ async function initAuthGate(){
       // cloud sebelum sempat disamakan — bikin streak & highscore "reset"
       // lagi padahal sebenarnya cuma kalah cepat sama sync.
       _bootStage('Menyinkronkan data…', 85);
-      await syncProfileWithCloud(savedUser);
+      await _withTimeout(syncProfileWithCloud(savedUser), 6000).catch(()=>{});
       if(_pendingAdminGate){
         // Admin baru aja login & lagi ditampilin layar "Selamat Datang
         // Kembali" yang nunggu tombol "Masuk ke Toolbox" dipencet manual
@@ -6868,6 +6884,10 @@ function iuBuildPage(){
           </div>
           <input class="iu-input" type="text" id="pushTitleInput" maxlength="60" placeholder="Judul notifikasi" autocomplete="off">
           <textarea class="iu-input" id="pushBodyInput" rows="3" maxlength="150" placeholder="Isi notifikasi (opsional)"></textarea>
+          <div id="pushCountInfo" style="display:flex;align-items:center;gap:8px;margin:0 2px 10px;font-size:12.5px;color:var(--muted);line-height:1.4;">
+            <span id="pushCountText" style="flex:1;">Menghitung penerima...</span>
+            <button type="button" id="pushCountRefresh" style="background:none;border:1px solid var(--line,rgba(255,255,255,.15));color:inherit;border-radius:8px;padding:3px 9px;font-size:11.5px;cursor:pointer;">Segarkan</button>
+          </div>
           <button class="iu-btn" id="pushSendBtn">${_mic('send',17)}<span>Kirim Notifikasi</span></button>
           <p class="iu-hint">Tidak masuk ke riwayat update. Tulis {nama} untuk menyapa nama tiap penerima.</p>
         </div>
@@ -6977,6 +6997,33 @@ function loadInfoUpdate(){
     const pTitle = document.getElementById('pushTitleInput');
     const pBody = document.getElementById('pushBodyInput');
     if(pBtn && pTitle && pBody){
+      /* Hitung perkiraan penerima SEBELUM kirim: jumlah token HP (fcmTokens) unik
+         dari semua pengguna. Toast hasil kirim tetap seperti semula. */
+      const cText = document.getElementById('pushCountText');
+      const cRefresh = document.getElementById('pushCountRefresh');
+      const loadPushCount = async ()=>{
+        if(!cText) return;
+        cText.textContent = 'Menghitung penerima...';
+        if(cRefresh) cRefresh.disabled = true;
+        try{
+          const snap = await db.collection('users').get();
+          const tokens = new Set();
+          let withToken = 0;
+          snap.forEach(d=>{
+            const t = (d.data()||{}).fcmTokens;
+            if(Array.isArray(t) && t.length){
+              withToken++;
+              t.forEach(x=>{ if(x) tokens.add(String(x)); });
+            }
+          });
+          cText.textContent = 'Perkiraan penerima: '+tokens.size+' perangkat ('+withToken+' dari '+snap.size+' pengguna)';
+        }catch(e){
+          cText.textContent = 'Gagal menghitung penerima, cek koneksi';
+        }
+        if(cRefresh) cRefresh.disabled = false;
+      };
+      if(cRefresh) cRefresh.onclick = loadPushCount;
+      loadPushCount();
       pBtn.onclick = async ()=>{
         const title = (pTitle.value||'').trim();
         const body = (pBody.value||'').trim();
@@ -7934,6 +7981,7 @@ const CATS = [
    {id:'downloader-fb', em:'🎬', nm:'Download Video/Reels Facebook & Instagram', desc:'Unduh video & reels Facebook atau Instagram — cukup tempel link, otomatis terdeteksi'},
    {id:'img-convert', em:'🔄', nm:'Konverter Format Gambar', desc:'Ubah gambar antar format JPG, PNG, dan WEBP'},
    {id:'sticker-maker', em:'🖼️', nm:'Pembuat Stiker', desc:'Ubah foto jadi stiker: potong foto, ubah bentuk, tambah outline putih dan teks yang posisinya bisa digeser, unduh WEBP 512px siap pakai'},
+   {id:'video-to-mp3', em:'🎵', nm:'Video ke MP3', desc:'Ambil musik atau suara dari video, ubah jadi file MP3 dan unduh'},
    {id:'brat-stiker', em:'💚', nm:'Brat Generator', desc:'Ketik teks, jadi stiker huruf kecil sempit yang memenuhi kotak. Unduh WEBP atau PNG'},
  ]},
  {id:'waktu', em:'🕒', nm:'Waktu', desc:'Stopwatch, alarm, kalender', tools:[
@@ -11883,40 +11931,53 @@ TOOL_RENDERERS['calc-geometri'] = (el)=>{
 
 /* -- Statistik -- */
 TOOL_RENDERERS['calc-statistik'] = (el)=>{
-  el.innerHTML = `
-    <div class="card">
-      <label>Masukkan angka (pisah dengan koma atau spasi)</label>
-      <textarea id="statInput" placeholder="Contoh: 10, 20, 30, 40, 50"></textarea>
-      <button class="btn" id="statCalc" style="margin-top:10px;">Hitung Statistik</button>
-    </div>
-    <div id="statResult"></div>
-  `;
-  document.getElementById('statCalc').onclick = ()=>{
-    const raw = document.getElementById('statInput').value;
-    const nums = raw.split(/[,\s]+/).map(x=>parseFloat(x)).filter(x=>!isNaN(x));
-    if(nums.length===0){ toast('Masukkan angka yang valid'); return; }
-    const n = nums.length;
-    const sum = nums.reduce((a,b)=>a+b,0);
-    const mean = sum/n;
-    const sorted = [...nums].sort((a,b)=>a-b);
-    const median = n%2===0 ? (sorted[n/2-1]+sorted[n/2])/2 : sorted[(n-1)/2];
-    const freq = {};
-    nums.forEach(x=>freq[x]=(freq[x]||0)+1);
-    const maxFreq = Math.max(...Object.values(freq));
-    const modes = Object.keys(freq).filter(k=>freq[k]===maxFreq);
-    const variance = nums.reduce((a,b)=>a+(b-mean)**2,0)/n;
-    const std = Math.sqrt(variance);
-    document.getElementById('statResult').innerHTML = `
-      <div class="stat-row"><div class="s"><b>${n}</b><span>Jumlah Data</span></div><div class="s"><b>${fmtNum(sum)}</b><span>Total</span></div></div>
-      <div class="grid2">
-        <div class="result-box"><div class="big">${fmtNum(mean)}</div><div class="lbl">Rata-rata</div></div>
-        <div class="result-box"><div class="big">${fmtNum(median)}</div><div class="lbl">Median</div></div>
-        <div class="result-box"><div class="big">${modes.length===Object.keys(freq).length? '-' : modes.join(', ')}</div><div class="lbl">Modus</div></div>
-        <div class="result-box"><div class="big">${fmtNum(std)}</div><div class="lbl">Std. Deviasi</div></div>
+  _rdCss();
+  const $=id=>el.querySelector('#'+id);
+  let sampel=false;
+  el.innerHTML=`
+    <div class="rd-lbl">Data angka</div>
+    <textarea id="statInput" placeholder="Contoh: 10, 20, 30, 40, 50 (desimal pakai titik)" style="min-height:90px;margin-top:6px;"></textarea>
+    <div class="rd-seg" id="statMode"><button type="button" class="on" data-m="p">Populasi</button><button type="button" data-m="s">Sampel</button></div>
+    <div id="statResult"></div>`;
+  const f=v=>Number.isFinite(v)?(+v.toFixed(4)).toLocaleString('id-ID',{maximumFractionDigits:4}):'-';
+  const med=a=>{ const n=a.length; return n%2?a[(n-1)/2]:(a[n/2-1]+a[n/2])/2; };
+  const run=()=>{
+    const nums=$('statInput').value.split(/[,;\s]+/).map(x=>parseFloat(x)).filter(x=>!isNaN(x));
+    const box=$('statResult');
+    if(!nums.length){ box.innerHTML='<div class="empty-state" style="padding:18px 8px;">Ketik angka di atas, hasilnya langsung muncul.</div>'; return; }
+    const n=nums.length, sum=nums.reduce((a,b)=>a+b,0), mean=sum/n, sorted=[...nums].sort((a,b)=>a-b);
+    const mn=sorted[0], mx=sorted[n-1], median=med(sorted);
+    const q1=n>1?med(sorted.slice(0,Math.floor(n/2))):mn, q3=n>1?med(sorted.slice(Math.ceil(n/2))):mx;
+    const freq={}; nums.forEach(x=>freq[x]=(freq[x]||0)+1);
+    const mf=Math.max(...Object.values(freq)), keys=Object.keys(freq);
+    const modes=(mf===1)?'-':keys.filter(k=>freq[k]===mf).slice(0,4).join(', ');
+    const ss=nums.reduce((a,b)=>a+(b-mean)**2,0), den=sampel?(n-1):n;
+    const varr=den>0?ss/den:NaN, std=Math.sqrt(varr);
+    let bars;
+    if(n<=24){ const r=(mx-mn)||1; bars=sorted.map(v=>8+92*(v-mn)/r); }
+    else { const B=16, r=(mx-mn)||1, c=new Array(B).fill(0); sorted.forEach(v=>{ c[Math.min(B-1,Math.floor((v-mn)/r*B))]++; }); const m=Math.max(...c); bars=c.map(x=>6+94*x/m); }
+    box.innerHTML=`
+      <div class="rd-tiles">
+        <div class="rd-tile hero"><span>RATA-RATA</span><b>${f(mean)}</b></div>
+        <div class="rd-tile"><b>${f(median)}</b><span>MEDIAN</span></div>
+        <div class="rd-tile"><b>${modes}</b><span>MODUS</span></div>
+        <div class="rd-tile"><b>${f(std)}</b><span>STD. DEVIASI</span></div>
+        <div class="rd-tile"><b>${n}</b><span>JUMLAH DATA</span></div>
+        <div class="rd-tile"><b>${f(sum)}</b><span>TOTAL</span></div>
+        <div class="rd-tile"><b>${f(mx-mn)}</b><span>RENTANG</span></div>
+        <div class="rd-tile"><b>${f(mn)}</b><span>MIN</span></div>
+        <div class="rd-tile"><b>${f(mx)}</b><span>MAKS</span></div>
+        <div class="rd-tile"><b>${f(q1)}</b><span>Q1</span></div>
+        <div class="rd-tile"><b>${f(q3)}</b><span>Q3</span></div>
+        <div class="rd-tile"><b>${f(varr)}</b><span>VARIANS</span></div>
       </div>
-      <div class="small-note">Min: ${fmtNum(sorted[0])} · Max: ${fmtNum(sorted[n-1])} · Varians: ${fmtNum(variance)}</div>
-    `;
+      <div class="rd-lbl" style="margin-top:14px;">${n<=24?'Data terurut':'Sebaran data'}</div>
+      <div class="rd-bars">${bars.map(h=>`<i style="height:${h}%"></i>`).join('')}</div>`;
   };
+  $('statInput').addEventListener('input',run);
+  $('statMode').onclick=e=>{ const b=e.target.closest('button'); if(!b) return; sampel=b.dataset.m==='s';
+    el.querySelectorAll('#statMode button').forEach(x=>x.classList.toggle('on',x===b)); run(); };
+  run();
 };
 
 /* -- Persentase -- */
@@ -11960,29 +12021,96 @@ TOOL_RENDERERS['calc-persen'] = (el)=>{
   draw('a');
 };
 
+/* ---------- Gaya bersama untuk tampilan baru Diskon, Kurs, Text Cleaner, Statistik ---------- */
+function _rdCss(){
+  if(document.getElementById('rdCss')) return;
+  const st=document.createElement('style'); st.id='rdCss';
+  st.textContent=`
+  .rd-seg{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 2px}
+  .rd-seg button{flex:1 1 0;min-width:52px;padding:9px 6px;border-radius:12px;border:1.5px solid var(--border);background:var(--surface2);color:var(--text);font-weight:700;font-size:13px;cursor:pointer}
+  .rd-seg button.on{background:color-mix(in srgb,var(--accent) 28%,var(--surface2));border-color:var(--accent)}
+  .rd-big{width:100%;box-sizing:border-box;background:transparent;border:0;outline:0;color:var(--text);font-size:30px;font-weight:800;padding:2px 0;font-family:inherit}
+  .rd-big::placeholder{opacity:.3}
+  .rd-lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:700}
+  .rd-receipt{position:relative;background:var(--surface);border:1.5px solid var(--border);border-radius:14px;padding:16px 16px 18px;margin-top:12px;
+    -webkit-mask:radial-gradient(circle 7px at 7px 100%,#0000 98%,#000) -7px 0/14px 100%;mask:radial-gradient(circle 7px at 7px 100%,#0000 98%,#000) -7px 0/14px 100%}
+  .rd-rrow{display:flex;justify-content:space-between;gap:10px;padding:6px 0;font-size:14px}
+  .rd-rrow span:first-child{color:var(--muted)}
+  .rd-rrow.neg b{color:#34d399}.rd-rrow.pos b{color:#fbbf24}
+  .rd-dash{border-top:2px dashed var(--border);margin:8px 0}
+  .rd-total{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+  .rd-total b{font-size:28px;font-weight:800;letter-spacing:-.5px}
+  .rd-badge{display:inline-block;margin-top:10px;padding:5px 12px;border-radius:99px;background:color-mix(in srgb,#34d399 22%,transparent);color:#34d399;font-weight:700;font-size:12.5px}
+  .rd-panel{background:var(--surface);border:1.5px solid var(--border);border-radius:18px;padding:14px 16px}
+  .rd-panel select{background:var(--surface2);color:var(--text);border:1.5px solid var(--border);border-radius:10px;padding:7px 10px;font-weight:700;font-size:14px;max-width:62%}
+  .rd-swap{display:grid;place-items:center;width:44px;height:44px;margin:-14px auto;position:relative;z-index:2;border-radius:50%;background:var(--accent);color:#fff;border:4px solid var(--bg,#0b0f1a);cursor:pointer;font-size:20px;font-weight:800}
+  .rd-tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}
+  .rd-tile{background:var(--surface);border:1.5px solid var(--border);border-radius:14px;padding:10px 8px;text-align:center;min-width:0}
+  .rd-tile b{display:block;font-size:17px;font-weight:800;word-break:break-all}
+  .rd-tile span{font-size:10.5px;color:var(--muted);font-weight:700;letter-spacing:.04em}
+  .rd-tile.hero{grid-column:1/-1;background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 35%,var(--surface)),var(--surface));text-align:left;padding:14px 16px}
+  .rd-tile.hero b{font-size:30px}
+  .rd-bars{display:flex;align-items:flex-end;gap:3px;height:90px;margin-top:12px;padding:8px 8px 0;background:var(--surface);border:1.5px solid var(--border);border-radius:14px}
+  .rd-bars i{flex:1;min-width:2px;border-radius:4px 4px 0 0;background:linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 35%,transparent))}
+  .rd-sw{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;background:var(--surface2);border:1.5px solid var(--border);margin-top:8px;font-size:13.5px;font-weight:600;cursor:pointer}
+  .rd-sw input{display:none}
+  .rd-sw i{position:relative;flex:none;width:40px;height:23px;border-radius:99px;background:color-mix(in srgb,var(--text) 22%,transparent);transition:.2s}
+  .rd-sw i::after{content:"";position:absolute;left:3px;top:3px;width:17px;height:17px;border-radius:50%;background:#fff;transition:.2s}
+  .rd-sw input:checked+i{background:var(--accent)}
+  .rd-sw input:checked+i::after{transform:translateX(17px)}
+  .rd-out{width:100%;box-sizing:border-box;min-height:120px;white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.5;background:var(--surface);border:1.5px dashed var(--border);border-radius:14px;padding:12px}
+  .rd-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+  .rd-chips span{padding:4px 10px;border-radius:99px;background:var(--surface2);border:1px solid var(--border);font-size:12px;font-weight:700}
+  `;
+  document.head.appendChild(st);
+}
+
 /* -- Diskon & Pajak -- */
 TOOL_RENDERERS['calc-diskon'] = (el)=>{
-  el.innerHTML = `
-    <div class="card">
-      <div class="field"><label>Harga awal (Rp)</label><input type="number" id="dHarga" placeholder="100000"></div>
-      <div class="field"><label>Diskon (%)</label><input type="number" id="dDiskon" placeholder="10"></div>
-      <div class="field"><label>Pajak / PPN (%)</label><input type="number" id="dPajak" placeholder="11"></div>
-      <button class="btn" id="dBtn">Hitung</button>
+  _rdCss();
+  const $=id=>el.querySelector('#'+id);
+  let dsk=10, ppn=11;
+  const rp=n=>'Rp '+Math.round(n).toLocaleString('id-ID');
+  el.innerHTML=`
+    <div class="rd-panel">
+      <div class="rd-lbl">Harga awal</div>
+      <div style="display:flex;align-items:baseline;gap:8px;"><span style="font-size:20px;font-weight:800;opacity:.6;">Rp</span><input class="rd-big" id="dHarga" type="number" inputmode="decimal" placeholder="100000"></div>
+      <div class="rd-lbl" style="margin-top:12px;">Diskon</div>
+      <div class="rd-seg" id="dSegD">${[0,10,20,30,50].map(v=>`<button type="button" data-v="${v}" class="${v===10?'on':''}">${v}%</button>`).join('')}<button type="button" data-v="x">Lain</button></div>
+      <input type="number" id="dDiskon" inputmode="decimal" placeholder="Diskon (%)" style="display:none;margin-top:8px;">
+      <div class="rd-lbl" style="margin-top:12px;">Pajak (PPN)</div>
+      <div class="rd-seg" id="dSegP">${[0,11,12].map(v=>`<button type="button" data-v="${v}" class="${v===11?'on':''}">${v}%</button>`).join('')}<button type="button" data-v="x">Lain</button></div>
+      <input type="number" id="dPajak" inputmode="decimal" placeholder="Pajak (%)" style="display:none;margin-top:8px;">
     </div>
-    <div id="dRes"></div>
-  `;
-  document.getElementById('dBtn').onclick = ()=>{
-    const h = parseFloat(document.getElementById('dHarga').value)||0;
-    const d = parseFloat(document.getElementById('dDiskon').value)||0;
-    const p = parseFloat(document.getElementById('dPajak').value)||0;
-    const setelahDiskon = h - (h*d/100);
-    const pajakRp = setelahDiskon*p/100;
-    const total = setelahDiskon+pajakRp;
-    document.getElementById('dRes').innerHTML = `
-      <div class="result-box"><div class="big">Rp ${fmtNum(total,0)}</div><div class="lbl">Total Akhir</div></div>
-      <div class="small-note">Harga awal: Rp ${fmtNum(h,0)} · Potongan diskon: Rp ${fmtNum(h*d/100,0)} · Setelah diskon: Rp ${fmtNum(setelahDiskon,0)} · Pajak: Rp ${fmtNum(pajakRp,0)}</div>
-    `;
+    <div class="rd-receipt" id="dRes"></div>
+    <button class="btn secondary" id="dCopy" type="button" style="margin-top:10px;"><i class=svi-copy></i> Salin rincian</button>`;
+  let last='';
+  const calc=()=>{
+    const h=parseFloat($('dHarga').value)||0;
+    const d=$('dDiskon').style.display!=='none'?(parseFloat($('dDiskon').value)||0):dsk;
+    const p=$('dPajak').style.display!=='none'?(parseFloat($('dPajak').value)||0):ppn;
+    const pot=h*d/100, after=h-pot, tax=after*p/100, total=after+tax;
+    last=`Harga awal ${rp(h)}\nDiskon ${d}% -${rp(pot)}\nSetelah diskon ${rp(after)}\nPPN ${p}% +${rp(tax)}\nTotal ${rp(total)}`;
+    $('dRes').innerHTML=`
+      <div class="rd-rrow"><span>Harga awal</span><b>${rp(h)}</b></div>
+      <div class="rd-rrow neg"><span>Diskon ${d}%</span><b>- ${rp(pot)}</b></div>
+      <div class="rd-rrow"><span>Setelah diskon</span><b>${rp(after)}</b></div>
+      <div class="rd-rrow pos"><span>PPN ${p}%</span><b>+ ${rp(tax)}</b></div>
+      <div class="rd-dash"></div>
+      <div class="rd-total"><span class="rd-lbl">Total bayar</span><b>${rp(total)}</b></div>
+      ${pot>0?`<div class="rd-badge">Kamu hemat ${rp(pot)}</div>`:''}`;
   };
+  const seg=(id,inputId,set)=>{
+    $(id).onclick=e=>{ const b=e.target.closest('button'); if(!b) return;
+      el.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));
+      if(b.dataset.v==='x'){ $(inputId).style.display='block'; $(inputId).focus(); }
+      else { $(inputId).style.display='none'; set(parseFloat(b.dataset.v)); }
+      calc(); };
+  };
+  seg('dSegD','dDiskon',v=>dsk=v); seg('dSegP','dPajak',v=>ppn=v);
+  ['dHarga','dDiskon','dPajak'].forEach(i=>$(i).addEventListener('input',calc));
+  $('dCopy').onclick=()=>copyText(last);
+  calc();
 };
 
 /* -- Cicilan Sederhana -- */
@@ -12013,53 +12141,59 @@ TOOL_RENDERERS['calc-cicilan'] = (el)=>{
 
 /* -- Konversi Mata Uang -- */
 TOOL_RENDERERS['kurs'] = (el)=>{
-  const currencies = ['IDR','USD','EUR','JPY','GBP','SGD','MYR','AUD','CNY','KRW','SAR','THB','INR','CHF','CAD'];
-  el.innerHTML = `
-    <div class="card">
-      <div class="field"><label>Jumlah</label><input type="number" id="kJumlah" value="1" min="0"></div>
-      <div class="grid2">
-        <div class="field"><label>Dari</label><select id="kDari">${currencies.map(c=>`<option ${c==='USD'?'selected':''}>${c}</option>`).join('')}</select></div>
-        <div class="field"><label>Ke</label><select id="kKe">${currencies.map(c=>`<option ${c==='IDR'?'selected':''}>${c}</option>`).join('')}</select></div>
-      </div>
-      <button class="btn" id="kBtn"><i class=svi-refresh></i> Konversi Sekarang</button>
+  _rdCss();
+  const $=id=>el.querySelector('#'+id);
+  const CUR=[['IDR','Rupiah'],['USD','Dolar AS'],['EUR','Euro'],['JPY','Yen Jepang'],['GBP','Pound Inggris'],['SGD','Dolar Singapura'],['MYR','Ringgit Malaysia'],['AUD','Dolar Australia'],['CNY','Yuan China'],['KRW','Won Korea'],['SAR','Riyal Saudi'],['AED','Dirham UEA'],['THB','Baht Thailand'],['INR','Rupee India'],['CHF','Franc Swiss'],['CAD','Dolar Kanada'],['HKD','Dolar Hong Kong'],['NZD','Dolar Selandia Baru'],['PHP','Peso Filipina'],['VND','Dong Vietnam'],['TRY','Lira Turki']];
+  const opts=sel=>CUR.map(([c,n])=>`<option value="${c}" ${c===sel?'selected':''}>${c} - ${n}</option>`).join('');
+  let rates=null, base='', stamp=0, fromCache=false;
+  const fmt=v=>{ if(!isFinite(v)) return '-'; return v.toLocaleString('id-ID',{maximumFractionDigits: Math.abs(v)<1?6:(Math.abs(v)<100?4:2)}); };
+  el.innerHTML=`
+    <div class="rd-panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><span class="rd-lbl">Punya</span><select id="kDari">${opts('USD')}</select></div>
+      <input class="rd-big" id="kJumlah" type="number" inputmode="decimal" value="1" min="0">
     </div>
-    <div id="kRes"></div>
-    <p class="small-note">Kurs diambil dari layanan kurs online dan membutuhkan koneksi internet.</p>
-  `;
-  document.getElementById('kBtn').onclick = async ()=>{
-    const jml = parseFloat(document.getElementById('kJumlah').value);
-    const dari = document.getElementById('kDari').value;
-    const ke = document.getElementById('kKe').value;
-    const res = document.getElementById('kRes');
-
-    if(!Number.isFinite(jml) || jml < 0) return toast('Jumlah tidak valid');
-    if(dari === ke){
-      res.innerHTML = `<div class="result-box"><div class="big">${fmtNum(jml,2)} ${ke}</div><div class="lbl">${fmtNum(jml)} ${dari} =</div></div>`;
-      return;
-    }
-
-    res.innerHTML = `<div class="result-box"><div class="lbl">Mengambil kurs terbaru...</div></div>`;
+    <button class="rd-swap" id="kSwap" type="button" aria-label="Tukar mata uang">&#8645;</button>
+    <div class="rd-panel" style="background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 30%,var(--surface)),var(--surface));">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><span class="rd-lbl">Jadi</span><select id="kKe">${opts('IDR')}</select></div>
+      <div class="rd-big" id="kHasil" style="word-break:break-all;">-</div>
+    </div>
+    <div class="rd-chips" id="kInfo"></div>
+    <button class="btn secondary" id="kBtn" type="button" style="margin-top:10px;"><i class=svi-refresh></i> Perbarui kurs</button>
+    <p class="small-note">Kurs diambil dari layanan online. Kalau tidak ada internet, kurs terakhir yang tersimpan di HP dipakai.</p>`;
+  const keyOf=b=>'sann_kurs_'+b;
+  const show=()=>{
+    const jml=parseFloat($('kJumlah').value), ke=$('kKe').value, dari=$('kDari').value;
+    if(!Number.isFinite(jml)||jml<0){ $('kHasil').textContent='-'; return; }
+    if(dari===ke){ $('kHasil').textContent=fmt(jml)+' '+ke; $('kInfo').innerHTML=''; return; }
+    if(!rates||base!==dari||typeof rates[ke]!=='number'){ $('kHasil').textContent='...'; return; }
+    $('kHasil').textContent=fmt(jml*rates[ke])+' '+ke;
+    const ago=stamp?new Date(stamp).toLocaleString('id-ID'):'-';
+    $('kInfo').innerHTML=`<span>1 ${dari} = ${fmt(rates[ke])} ${ke}</span><span>1 ${ke} = ${fmt(1/rates[ke])} ${dari}</span><span>${fromCache?'Tersimpan':'Update'}: ${ago}</span>`;
+  };
+  const load=async(force)=>{
+    const dari=$('kDari').value;
+    try{ const c=JSON.parse(localStorage.getItem(keyOf(dari))||'null'); if(c&&c.rates&&!force&&Date.now()-c.t<3600000){ rates=c.rates; base=dari; stamp=c.t; fromCache=true; show(); return; } }catch(e){}
+    $('kHasil').textContent='...';
     try{
-      const r = await fetch(`https://open.er-api.com/v6/latest/${encodeURIComponent(dari)}`, {cache:'no-store'});
+      const r=await fetch('https://open.er-api.com/v6/latest/'+encodeURIComponent(dari),{cache:'no-store'});
       if(!r.ok) throw new Error('HTTP '+r.status);
-      const data = await r.json();
-      if(data.result !== 'success' || !data.rates || typeof data.rates[ke] !== 'number') throw new Error('Kurs tidak tersedia');
-
-      const rate = data.rates[ke];
-      const val = jml * rate;
-      const updated = data.time_last_update_utc ? new Date(data.time_last_update_utc).toLocaleString('id-ID') : '-';
-
-      res.innerHTML = `
-        <div class="result-box">
-          <div class="big">${fmtNum(val,2)} ${ke}</div>
-          <div class="lbl">${fmtNum(jml)} ${dari} =</div>
-        </div>
-        <div class="small-note">Kurs 1 ${dari} = ${fmtNum(rate,6)} ${ke} · Update: ${updated}</div>
-      `;
+      const d=await r.json();
+      if(d.result!=='success'||!d.rates) throw new Error('data');
+      rates=d.rates; base=dari; stamp=d.time_last_update_utc?new Date(d.time_last_update_utc).getTime():Date.now(); fromCache=false;
+      try{ localStorage.setItem(keyOf(dari),JSON.stringify({t:stamp,rates:d.rates})); }catch(e){}
+      show();
     }catch(e){
-      res.innerHTML = `<div class="empty-state"><span class="em"><i class=svi-alert></i></span>Gagal mengambil data kurs.<br><small>Pastikan internet aktif lalu coba lagi.</small></div>`;
+      try{ const c=JSON.parse(localStorage.getItem(keyOf(dari))||'null'); if(c&&c.rates){ rates=c.rates; base=dari; stamp=c.t; fromCache=true; show(); toast('Offline, memakai kurs tersimpan'); return; } }catch(_){}
+      $('kHasil').textContent='-';
+      $('kInfo').innerHTML='<span>Gagal mengambil kurs. Sambungkan internet lalu coba lagi.</span>';
     }
   };
+  $('kJumlah').addEventListener('input',show);
+  $('kKe').addEventListener('change',show);
+  $('kDari').addEventListener('change',()=>load(false));
+  $('kSwap').onclick=()=>{ const a=$('kDari').value; $('kDari').value=$('kKe').value; $('kKe').value=a; load(false); };
+  $('kBtn').onclick=()=>load(true);
+  load(false);
 };
 
 /* -- Unit Converter -- */
@@ -12519,8 +12653,58 @@ TOOL_RENDERERS['text-codec'] = (el)=>{
         <div class="chip" onclick="tcRun('rot13')">ROT13</div>
       </div>
     </div>
+    <div class="card">
+      <label>Atau pakai file</label>
+      <input type="file" id="tcFile">
+      <div id="tcFileInfo" class="small-note" style="margin-top:6px;">Belum ada file dipilih. Maksimal 25 MB.</div>
+      <div class="chip-row" style="margin-top:10px;">
+        <div class="chip" onclick="tcFileRun('enc')">Encode file (Base64)</div>
+        <div class="chip" onclick="tcFileRun('dec')">Decode file (Base64)</div>
+      </div>
+      <div class="small-note" style="margin-top:8px;">Encode: file apa saja diubah jadi teks Base64 (.b64.txt). Decode: file teks Base64 dikembalikan jadi file aslinya. Hasil langsung diunduh.</div>
+    </div>
     <div id="tcRes"></div>
   `;
+  const _tcDL = (u8, name, mime)=>new Promise((ok,no)=>{
+    const fr = new FileReader();
+    fr.onload = ()=>{ AndroidDL(fr.result, name, mime).then(ok,no); };
+    fr.onerror = ()=>no(fr.error);
+    fr.readAsDataURL(new Blob([u8],{type:mime}));
+  });
+  document.getElementById('tcFile').onchange = (e)=>{
+    const f = e.target.files[0];
+    document.getElementById('tcFileInfo').textContent = f ? (f.name+' ('+(f.size/1024).toFixed(1)+' KB)') : 'Belum ada file dipilih. Maksimal 25 MB.';
+  };
+  window.tcFileRun = async (mode)=>{
+    const f = document.getElementById('tcFile').files[0];
+    if(!f) return toast('Pilih file dulu');
+    if(f.size > 25*1024*1024) return toast('File terlalu besar (maks 25 MB)');
+    const res = document.getElementById('tcRes');
+    try{
+      if(mode==='enc'){
+        const dataUrl = await new Promise((ok,no)=>{ const r=new FileReader(); r.onload=()=>ok(r.result); r.onerror=()=>no(r.error); r.readAsDataURL(f); });
+        const b64 = String(dataUrl).split(',')[1] || '';
+        const bytes = new TextEncoder().encode(b64);
+        await _tcDL(bytes, f.name+'.b64.txt', 'text/plain');
+        res.innerHTML = '<div class="result-box"><div class="big" style="font-size:14px;">Encode selesai</div><div class="lbl">'+f.name+'.b64.txt ('+(bytes.length/1024).toFixed(1)+' KB)</div></div>';
+      }else{
+        let txt = await new Promise((ok,no)=>{ const r=new FileReader(); r.onload=()=>ok(String(r.result)); r.onerror=()=>no(r.error); r.readAsText(f); });
+        const comma = txt.indexOf(',');
+        if(/^\s*data:/i.test(txt) && comma>-1) txt = txt.slice(comma+1);
+        txt = txt.replace(/\s+/g,'');
+        const bin = atob(txt);
+        const u8 = new Uint8Array(bin.length);
+        for(let i=0;i<bin.length;i++) u8[i] = bin.charCodeAt(i);
+        const m = f.name.match(/^(.+)\.b64\.txt$/i);
+        const outName = m ? m[1] : 'hasil-decode.bin';
+        await _tcDL(u8, outName, 'application/octet-stream');
+        res.innerHTML = '<div class="result-box"><div class="big" style="font-size:14px;">Decode selesai</div><div class="lbl">'+outName+' ('+(u8.length/1024).toFixed(1)+' KB)</div></div>';
+      }
+      toast('File tersimpan');
+    }catch(err){
+      res.innerHTML = '<div class="result-box"><div class="big" style="font-size:14px;">Gagal memproses file</div><div class="lbl">'+(mode==='dec'?'Isi file bukan Base64 yang valid':'File tidak bisa dibaca')+'</div></div>';
+    }
+  };
   window.tcRun = (mode)=>{
     const txt = document.getElementById('tcInput').value;
     if(!txt) return toast('Masukkan teks dulu');
@@ -12568,19 +12752,51 @@ TOOL_RENDERERS['case-conv'] = (el)=>{
 
 /* -- Text Cleaner -- */
 TOOL_RENDERERS['text-cleaner'] = (el)=>{
-  el.innerHTML = `
-    <div class="card">
-      <textarea id="tclInput" placeholder="Tempel teks berantakan di sini..."></textarea>
-      <button class="btn" id="tclBtn" style="margin-top:10px;"><i class=svi-trash></i> Bersihkan Teks</button>
-    </div>
-    <div id="tclRes"></div>
-  `;
-  document.getElementById('tclBtn').onclick = ()=>{
-    let txt = document.getElementById('tclInput').value;
-    if(!txt) return toast('Masukkan teks dulu');
-    txt = txt.replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').replace(/[^\S\r\n]+$/gm,'').trim();
-    document.getElementById('tclRes').innerHTML = `<div class="result-box" style="text-align:left;"><div class="big" style="font-size:14px;white-space:pre-wrap;">${txt}</div></div><button class="btn secondary" style="margin-top:8px;" onclick="copyText(\`${txt.replace(/`/g,'')}\`)"><i class=svi-copy></i> Salin Hasil</button>`;
+  _rdCss();
+  const $=id=>el.querySelector('#'+id);
+  const RULES=[
+    ['sp','Rapikan spasi ganda dan tab',true],
+    ['trim','Hapus spasi di awal dan akhir baris',true],
+    ['bl','Kurangi baris kosong berlebih',true],
+    ['allbl','Hapus semua baris kosong',false],
+    ['odd','Hapus karakter tak terlihat dan aneh',true],
+    ['dup','Hapus baris yang sama (duplikat)',false],
+    ['one','Gabungkan jadi satu paragraf',false]
+  ];
+  el.innerHTML=`
+    <div class="rd-lbl">Teks berantakan</div>
+    <textarea id="tclInput" placeholder="Tempel teks di sini..." style="min-height:110px;margin-top:6px;"></textarea>
+    <div class="rd-chips" id="tclCnt"></div>
+    <div class="rd-lbl" style="margin-top:14px;">Yang dibersihkan</div>
+    ${RULES.map(([k,l,on])=>`<label class="rd-sw"><span>${l}</span><input type="checkbox" data-r="${k}" ${on?'checked':''}><i></i></label>`).join('')}
+    <div class="rd-lbl" style="margin-top:14px;">Hasil</div>
+    <div class="rd-out" id="tclOut" style="margin-top:6px;"></div>
+    <div style="display:flex;gap:8px;margin-top:10px;">
+      <button class="btn" id="tclCopy" type="button" style="flex:1;"><i class=svi-copy></i> Salin hasil</button>
+      <button class="btn secondary" id="tclUse" type="button" style="flex:1;">Pakai sebagai input</button>
+    </div>`;
+  let out='';
+  const on=k=>el.querySelector('[data-r="'+k+'"]').checked;
+  const run=()=>{
+    const src=$('tclInput').value; let t=src;
+    if(on('odd')) t=t.replace(/[\u200B-\u200F\u2028-\u202F\u2060-\u206F\uFEFF\u00AD]/g,'').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g,'').replace(/\u00A0/g,' ');
+    t=t.replace(/\r\n?/g,'\n');
+    if(on('sp')) t=t.replace(/[ \t]+/g,' ');
+    if(on('trim')) t=t.split('\n').map(x=>x.trim()).join('\n');
+    if(on('dup')){ const seen=new Set(); t=t.split('\n').filter(x=>{ if(!x.trim()) return true; if(seen.has(x)) return false; seen.add(x); return true; }).join('\n'); }
+    if(on('allbl')) t=t.split('\n').filter(x=>x.trim()).join('\n');
+    else if(on('bl')) t=t.replace(/\n{3,}/g,'\n\n');
+    if(on('one')) t=t.split('\n').map(x=>x.trim()).filter(Boolean).join(' ');
+    t=t.trim(); out=t;
+    $('tclOut').textContent=t||'Hasil bersih muncul di sini.';
+    const words=x=>(x.trim()?x.trim().split(/\s+/).length:0);
+    $('tclCnt').innerHTML=src?`<span>${src.length} karakter</span><span>Jadi ${t.length}</span><span>Dihapus ${Math.max(0,src.length-t.length)}</span><span>${words(t)} kata</span>`:'';
   };
+  $('tclInput').addEventListener('input',run);
+  el.querySelectorAll('[data-r]').forEach(c=>c.addEventListener('change',run));
+  $('tclCopy').onclick=()=>{ if(!out) return toast('Belum ada hasil'); copyText(out); };
+  $('tclUse').onclick=()=>{ if(!out) return toast('Belum ada hasil'); $('tclInput').value=out; run(); };
+  run();
 };
 
 /* -- Word & Character Counter -- */
@@ -14482,6 +14698,104 @@ TOOL_RENDERERS['sticker-maker'] = (el)=>{
   render();
 };
 
+/* ---------- Video ke MP3 ---------- */
+TOOL_RENDERERS['video-to-mp3'] = (el)=>{
+  const $=id=>el.querySelector('#'+id);
+  const MAXMB=100;
+  let kbps=192, busy=false, blobUrl=null, outBlob=null, outName='audio.mp3';
+  el.innerHTML=`
+    <div class="card">
+      <label>Pilih video (atau file audio)</label>
+      <input type="file" id="v2mFile" accept="video/*,audio/*">
+      <div class="small-note" id="v2mInfo" style="margin-top:6px;">Belum ada file dipilih. Maksimal ${MAXMB} MB.</div>
+      <label style="margin-top:10px;">Kualitas MP3</label>
+      <div class="chip-row" id="v2mQ">
+        <span class="chip" data-k="128">128 kbps</span>
+        <span class="chip active" data-k="192">192 kbps</span>
+        <span class="chip" data-k="256">256 kbps</span>
+      </div>
+      <button class="btn" id="v2mGo" type="button" style="margin-top:12px;"><i class=svi-music></i> Ubah ke MP3</button>
+      <div id="v2mProg" style="display:none;margin-top:12px;">
+        <div style="height:8px;border-radius:99px;background:rgba(255,255,255,.12);overflow:hidden;"><div id="v2mBar" style="height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--accent),#8b5cff);transition:width .15s;"></div></div>
+        <div class="small-note" id="v2mTxt" style="margin-top:6px;"></div>
+      </div>
+    </div>
+    <div id="v2mOut"></div>
+    <p class="small-note">Semua proses terjadi di HP kamu, video tidak diunggah ke mana pun. Video panjang butuh waktu dan memori lebih banyak. Kalau gagal, coba video yang lebih pendek. Pertama kali dipakai butuh internet untuk memuat pengubah MP3.</p>`;
+  const setP=(pct,txt)=>{ $('v2mProg').style.display='block'; $('v2mBar').style.width=Math.max(0,Math.min(100,pct))+'%'; $('v2mTxt').textContent=txt; };
+  const loadLame=()=>new Promise((ok,no)=>{
+    if(window.lamejs) return ok();
+    const sc=document.createElement('script');
+    sc.src='https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js';
+    sc.onload=()=>window.lamejs?ok():no(new Error('lame')); sc.onerror=()=>no(new Error('lame'));
+    document.head.appendChild(sc);
+  });
+  const decode=(buf)=>new Promise((ok,no)=>{
+    const AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC) return no(new Error('noaudio'));
+    const ctx=new AC();
+    const done=(a)=>{ try{ctx.close();}catch(e){} ok(a); };
+    const fail=(e)=>{ try{ctx.close();}catch(_){} no(e||new Error('decode')); };
+    try{ const r=ctx.decodeAudioData(buf,done,fail); if(r&&r.then) r.then(done,fail); }catch(e){ fail(e); }
+  });
+  const toInt16=(f32)=>{ const o=new Int16Array(f32.length); for(let i=0;i<f32.length;i++){ const v=Math.max(-1,Math.min(1,f32[i])); o[i]=v<0?v*0x8000:v*0x7FFF; } return o; };
+  const tick=()=>new Promise(r=>setTimeout(r,0));
+  $('v2mFile').onchange=e=>{
+    const f=e.target.files[0];
+    $('v2mInfo').textContent=f?(f.name+' ('+(f.size/1048576).toFixed(1)+' MB)'):'Belum ada file dipilih. Maksimal '+MAXMB+' MB.';
+  };
+  $('v2mQ').onclick=e=>{ const c=e.target.closest('.chip'); if(!c||busy) return; kbps=parseInt(c.dataset.k);
+    el.querySelectorAll('#v2mQ .chip').forEach(x=>x.classList.toggle('active',x===c)); };
+  $('v2mGo').onclick=async()=>{
+    if(busy) return;
+    const f=$('v2mFile').files[0];
+    if(!f) return toast('Pilih video dulu');
+    if(f.size>MAXMB*1048576) return toast('File terlalu besar (maks '+MAXMB+' MB)');
+    busy=true; $('v2mGo').classList.add('ng-busy'); $('v2mOut').innerHTML='';
+    if(blobUrl){ URL.revokeObjectURL(blobUrl); blobUrl=null; }
+    try{
+      setP(3,'Memuat pengubah MP3...');
+      await loadLame();
+      setP(8,'Membaca file...');
+      const buf=await f.arrayBuffer();
+      setP(15,'Mengambil audio dari video...');
+      const audio=await decode(buf);
+      const ch=Math.min(2,audio.numberOfChannels), sr=audio.sampleRate;
+      if(sr<8000||sr>48000) throw new Error('samplerate');
+      const L=toInt16(audio.getChannelData(0)), R=ch>1?toInt16(audio.getChannelData(1)):null;
+      const enc=new lamejs.Mp3Encoder(ch,sr,kbps), parts=[], BLK=1152;
+      for(let i=0,n=0;i<L.length;i+=BLK,n++){
+        const out=ch>1?enc.encodeBuffer(L.subarray(i,i+BLK),R.subarray(i,i+BLK)):enc.encodeBuffer(L.subarray(i,i+BLK));
+        if(out.length) parts.push(new Int8Array(out));
+        if(n%60===0){ setP(20+75*i/L.length,'Mengubah ke MP3... '+Math.floor(100*i/L.length)+'%'); await tick(); }
+      }
+      const end=enc.flush(); if(end.length) parts.push(new Int8Array(end));
+      outBlob=new Blob(parts,{type:'audio/mpeg'});
+      outName=(f.name.replace(/\.[^.]+$/,'')||'audio')+'.mp3';
+      blobUrl=URL.createObjectURL(outBlob);
+      setP(100,'Selesai');
+      const dur=audio.duration, mm=Math.floor(dur/60), ss=Math.round(dur%60);
+      $('v2mOut').innerHTML=`<div class="card">
+        <div style="font-weight:700;word-break:break-word;margin-bottom:4px;">${outName.replace(/[<>&]/g,'')}</div>
+        <div class="small-note" style="margin-bottom:8px;">${mm} menit ${ss} detik, ${(outBlob.size/1048576).toFixed(2)} MB, ${kbps} kbps</div>
+        <audio controls src="${blobUrl}" style="width:100%;margin-bottom:10px;"></audio>
+        <button class="btn" id="v2mDl" type="button"><i class=svi-arrowd></i> Unduh MP3</button></div>`;
+      $('v2mDl').onclick=async()=>{
+        try{ await AndroidDL(blobUrl,outName,'audio/mpeg'); toast('MP3 tersimpan'); }
+        catch(e){ toast('Gagal menyimpan file'); }
+      };
+    }catch(err){
+      const m=String(err&&err.message||err);
+      $('v2mProg').style.display='none';
+      $('v2mOut').innerHTML='<div class="card"><div style="font-weight:700;margin-bottom:4px;">Gagal mengubah</div><div class="small-note">'+
+        (m==='lame'?'Pengubah MP3 gagal dimuat. Sambungkan internet sekali lalu coba lagi.':
+         m==='samplerate'?'Format audio video ini belum didukung.':
+         'Audio di video ini tidak bisa dibaca di HP kamu (format tidak didukung atau memori kurang). Coba video yang lebih pendek atau format MP4.')+'</div></div>';
+    }
+    busy=false; $('v2mGo').classList.remove('ng-busy');
+  };
+};
+
 /* ---------- Generator Nick Game ---------- */
 TOOL_RENDERERS['nick-game'] = (el)=>{
   const $=id=>document.getElementById(id);
@@ -14508,6 +14822,12 @@ TOOL_RENDERERS['nick-game'] = (el)=>{
   const STYLES=[['keren','Keren'],['imut','Imut'],['misterius','Misterius'],['sultan','Sultan'],['indo','Gaya Indo'],['aesthetic','Aesthetic'],['inggris','Inggris'],['sansekerta','Sansekerta'],['jepang','Jepang']];
   const CASES=[['awal','Awal saja'],['dua','Dua kapital'],['banyak','Banyak kapital']];
   const MAXSTYLE=3;
+  const GENDER={
+    cewek:{pre:['Putri','Dewi','Lady','Queen','Princess','Miss','Nona','Ayu','Bunga','Lily','Rose','Luna','Sakura','Hime','Mawar','Cantik','Manis','Bella','Aurora','Ratu'],
+           suf:['Princess','Queen','Lady','Dewi','Putri','Girl','Ayu','Bella','Rose','Lily','Hime','Chan','Angel','Beauty','Goddess','Ratu','Nona','Diva','Blossom','Mawar']},
+    cowok:{pre:['King','Prince','Lord','Bang','Mas','Kang','Cak','Raja','Pangeran','Mr','Sir','Bro','Pendekar','Jagoan','Kapten','Duke','Baron','Knight','Alpha','Boy'],
+           suf:['King','Prince','Lord','Bro','Boy','Man','Knight','Duke','Pangeran','Raja','Kun','Sama','Hero','Alpha','Baron','Jagoan','Pendekar','Warrior','Mas','Bang']}
+  };
   const DECOR=[['꧁','꧂'],['༺','༻'],['『','』'],['★彡','彡★'],['𓆩','𓆪'],['✦','✦'],['⟦','⟧'],['•°','°•'],['†','†'],['‡','‡'],['【','】'],['ᕙ','ᕗ'],['۝','۝'],['⛧','⛧']];
   const rng=(up,lo,dg)=>ch=>{const k=ch.charCodeAt(0);
     if(up&&k>=65&&k<=90) return String.fromCodePoint(up+k-65);
@@ -14520,7 +14840,7 @@ TOOL_RENDERERS['nick-game'] = (el)=>{
   const clean=t=>(t||'').replace(/[^A-Za-z0-9 ]/g,'').replace(/\s+/g,' ').trim();
   const LEET={a:'4',e:'3',i:'1',o:'0',s:'5',t:'7'};
   const up=(s,i)=>s.slice(0,i)+s.charAt(i).toUpperCase()+s.slice(i+1);
-  let sel=[], capMode='awal', timer=null;
+  let sel=[], capMode='awal', timer=null, gender='';
   if(!document.getElementById('ngAnimCss2')){
     const st=document.createElement('style'); st.id='ngAnimCss2';
     st.textContent='@keyframes ngPop{from{opacity:0;transform:scale(.82) translateY(14px)}to{opacity:1;transform:none}}'
@@ -14537,7 +14857,9 @@ TOOL_RENDERERS['nick-game'] = (el)=>{
   el.innerHTML=`
     <div class="card">
       <div class="field"><label>Nama dasar (opsional)</label><input type="text" id="ngBase" placeholder="mis. Mila, Rafa, Sann" maxlength="14"></div>
-      <label>Gaya <span class="small-note" id="ngCnt" style="display:inline;">(pilih maks. 3, kosong = acak)</span></label>
+      <label>Gender (opsional, tidak dihitung sebagai gaya)</label>
+      <div class="chip-row" id="ngGender"><span class="chip" data-g="cewek">Cewek</span><span class="chip" data-g="cowok">Cowok</span></div>
+      <label style="margin-top:10px;">Gaya <span class="small-note" id="ngCnt" style="display:inline;">(pilih maks. 3, kosong = acak)</span></label>
       <div class="chip-row" id="ngStyle">${STYLES.map(([k,l])=>`<span class="chip" data-s="${k}">${l}</span>`).join('')}</div>
       <div class="field" style="margin-top:10px;"><label>Mau buat berapa nick (1 sampai 30)</label>
         <input type="number" id="ngCount" inputmode="numeric" min="1" max="30" value="10" placeholder="mis. 10">
@@ -14582,9 +14904,11 @@ TOOL_RENDERERS['nick-game'] = (el)=>{
     const bw=base?base.split(' '):[];
     for(let t=0;t<60;t++){
       const st=pick(pool), W=WORDS[st], r=Math.random();
+      let pre=pick(W.pre), suf=pick(W.suf);
+      if(gender){ const G=GENDER[gender]; if(Math.random()<.5) pre=pick(G.pre); else suf=pick(G.suf); }
       let words;
-      if(bw.length) words = r<.4?[pick(W.pre),...bw] : r<.8?[...bw,pick(W.suf)] : [pick(W.pre),...bw,pick(W.suf)];
-      else words=[pick(W.pre),pick(W.suf)];
+      if(bw.length) words = r<.4?[pre,...bw] : r<.8?[...bw,suf] : [pre,...bw,suf];
+      else words=[pre,suf];
       if(new Set(words.map(x=>x.toLowerCase())).size<words.length) continue;
       words=applyCase(words,capMode);
       let n=words.join(spasi?' ':'');
@@ -14641,6 +14965,9 @@ TOOL_RENDERERS['nick-game'] = (el)=>{
     else { if(sel.length>=MAXSTYLE){ toast('Maksimal '+MAXSTYLE+' gaya'); return; } sel.push(s); }
     c.classList.toggle('active',sel.includes(s));
     $('ngCnt').textContent=sel.length?'('+sel.length+'/'+MAXSTYLE+' dipilih)':'(pilih maks. 3, kosong = acak)'; };
+  $('ngGender').onclick=e=>{ const c=e.target.closest('.chip'); if(!c) return; const g=c.dataset.g;
+    gender = (gender===g) ? '' : g;
+    el.querySelectorAll('#ngGender .chip').forEach(x=>x.classList.toggle('active',x.dataset.g===gender)); };
   $('ngCase').onclick=e=>{ const c=e.target.closest('.chip'); if(!c) return; capMode=c.dataset.c;
     el.querySelectorAll('#ngCase .chip').forEach(x=>x.classList.toggle('active',x===c)); };
   $('ngGo').onclick=go; go();
@@ -27306,8 +27633,9 @@ svg.fc-i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;s
     <div class="card" id="fcCtl">
       <div class="field"><label>Gaya</label><select id="fc_mode"><option value="mn">Pesan + Reaksi (WhatsApp)</option><option value="dm">DM + Keyboard (Instagram)</option><option value="st">Balasan story (Instagram)</option></select></div>
       <div class="field"><label>Isi pesan</label><textarea id="fc_text">mengikhlaskan juga bagian dari mencintai kan?</textarea></div>
+      <div class="field" id="fc_t2f" style="display:none"><label>Pesan kedua (opsional, gaya DM)</label><textarea id="fc_text2" rows="2" placeholder="Kosongkan kalau cuma satu pesan"></textarea></div>
       <div class="fc-row field"><div><label>Nama</label><input type="text" id="fc_name" value="someone"></div><div><label>Jam</label><input type="text" id="fc_time" value="9:59 PM"></div></div>
-      <div class="field"><label>Reaksi emoji</label><input type="text" id="fc_rx" value="👍 😂 😮 🙏"></div>
+      <div class="field"><label>Reaksi emoji</label><input type="text" id="fc_rx" value="👍 😂 😮 🙏 😢 💔"></div>
       <div class="field"><label>Latar</label><div class="fc-bgw"><select id="fc_bg"></select><button type="button" id="fc_dice" class="fc-dice" title="Ganti variasi latar" aria-label="Ganti variasi latar"><i class=svi-dice></i></button></div></div>
       <div class="field" id="fc_blurf" style="display:none"><label>Blur latar <span id="fc_blurv">6</span></label><input type="range" id="fc_blur" min="0" max="24" step="1" value="6" style="width:100%"></div>
       <div class="field"><label>Atau pakai foto sendiri</label><input type="file" id="fc_img" accept="image/*"></div>
@@ -27401,7 +27729,14 @@ function render(){
     h+='<div class="fc-ab" style="left:12px;right:12px;top:'+tp+'px;display:grid;gap:'+(wa?9:14)+'px"><div class="fc-rx">'+em+'<b>'+I('<path d="M12 6v12M6 12h12" stroke-width="2"/>')+'</b></div>'+bub+'<div class="fc-menu'+(wa?' fc-w':'')+'" style="width:'+(wa?250:240)+'px">'+mk(it)+'</div>'+(wa?'<div class="fc-menu fc-w" style="width:250px"><div>Lainnya\u2026'+ic.more+'</div></div>':'')+'</div>';
   }else if(m==='dm'){
     const bb=k?273:30,mb=(k?325:82)-off;
-    h+='<div class="fc-ab" style="left:0;right:0;bottom:'+mb+'px;display:flex;flex-direction:column;gap:20px"><div style="text-align:center;font-size:12px;opacity:.55">'+tm+'</div><div style="display:flex;align-items:flex-end;gap:9px;padding-left:16px">'+av(25)+'<div style="background:#262626;border-radius:22px;padding:10px 12px;max-width:230px;font-size:13.5px;line-height:1.4">'+t+'</div></div></div>'
+    const t2=esc($('text2').value.trim());
+    const bub=(txt,rad)=>'<div style="background:#262626;border-radius:'+rad+';padding:10px 12px;max-width:230px;font-size:13.5px;line-height:1.4">'+txt+'</div>';
+    const dmRows=t2
+      ? '<div style="display:flex;flex-direction:column;gap:3px">'
+        +'<div style="display:flex;align-items:flex-end;padding-left:50px">'+bub(t,'22px 22px 22px 6px')+'</div>'
+        +'<div style="display:flex;align-items:flex-end;gap:9px;padding-left:16px">'+av(25)+bub(t2,'6px 22px 22px 22px')+'</div></div>'
+      : '<div style="display:flex;align-items:flex-end;gap:9px;padding-left:16px">'+av(25)+bub(t,'22px')+'</div>';
+    h+='<div class="fc-ab" style="left:0;right:0;bottom:'+mb+'px;display:flex;flex-direction:column;gap:20px"><div style="text-align:center;font-size:12px;opacity:.55">'+tm+'</div>'+dmRows+'</div>'
      +'<div class="fc-ab" style="left:7px;right:7px;bottom:'+bb+'px;display:flex;align-items:center;gap:12px;background:#262626;border-radius:24px;padding:5px 14px 5px 5px"><span style="width:34px;height:34px;border-radius:50%;background:#6f3ef5;display:grid;place-items:center;flex:none">'+ic.cam+'</span><span style="flex:1;opacity:.55;font-size:14px;border-left:1.5px solid #fff;padding-left:3px">Message\u2026</span>'+ic.mic+ic.pic+ic.stk+ic.plus+'</div>'+(k?keys(0):'');
   }else{
     h+='<div class="fc-ab" style="left:0;right:0;top:'+(mt-9)+'px;text-align:center;font-size:12px;font-weight:600"><div style="width:70px;height:3px;border-radius:2px;background:#fff;margin:0 auto 12px"></div>'+n+' <span style="opacity:.55;font-weight:400">• '+tm+'</span></div>'
@@ -27411,8 +27746,8 @@ function render(){
   s.innerHTML=h;
 }
 
-  const upd=()=>{ render(); fit(); const wa=$('mode').value==='mn'&&$('bg').value==='wa'; $('dice').style.display=wa?'flex':'none'; $('blurf').style.display=(wa&&!$$('shot').dataset.img)?'block':'none'; $('blurv').textContent=$('blur').value; };
-  ['text','name','time','bg','kb','vpos','rx','blur'].forEach(i=>$(i).addEventListener('input',upd));
+  const upd=()=>{ render(); fit(); $('t2f').style.display=$('mode').value==='dm'?'block':'none'; const wa=$('mode').value==='mn'&&$('bg').value==='wa'; $('dice').style.display=wa?'flex':'none'; $('blurf').style.display=(wa&&!$$('shot').dataset.img)?'block':'none'; $('blurv').textContent=$('blur').value; };
+  ['text','text2','name','time','bg','kb','vpos','rx','blur'].forEach(i=>$(i).addEventListener('input',upd));
   $('mode').addEventListener('input',()=>{ fillBg(); if($('mode').value==='mn') $('bg').value='wa'; upd(); });
   $('dice').onclick=()=>{ variant=(variant+1)%PRE.length; upd(); };
   $('img').onchange=e=>{
